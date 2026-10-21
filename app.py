@@ -70,7 +70,10 @@ def extrair_op_do_texto(texto):
 
 
 def criar_nome_arquivo(item, nome_original):
-    """Cria o nome do PDF renomeado."""
+    """
+    Adiciona somente o Item antes do nome original,
+    preservando a razão social e as demais informações.
+    """
     item = str(item).strip()
     item = re.sub(r"\.0+$", "", item)
 
@@ -78,7 +81,7 @@ def criar_nome_arquivo(item, nome_original):
 
 
 def tamanho_mb(conteudo):
-    """Retorna o tamanho em MB apenas para informação no relatório."""
+    """Retorna o tamanho em MB."""
     return len(conteudo) / (1024 * 1024)
 
 
@@ -186,12 +189,16 @@ st.title("📄 Renomeador de PDFs")
 st.write(
     """
     O sistema identifica a Ordem de Pagamento, localiza o Item
-    correspondente no Excel e renomeia os documentos.
+    correspondente no Excel e adiciona o Item no início do nome
+    original do documento.
+
+    A razão social do fornecedor e as demais informações existentes
+    no nome original são preservadas.
 
     PDFs de qualquer tamanho podem ser processados.
-    Não há limite de tamanho configurado nem divisão de documentos
-    por tamanho. PDFs com vários anexos são analisados para
-    identificar as OPs e renomear cada documento completo.
+    Não há divisão de documentos por tamanho. PDFs com vários
+    anexos são analisados para identificar as OPs e separar
+    cada documento completo.
     """
 )
 
@@ -344,8 +351,8 @@ if df is not None:
                         }]
 
                     else:
-                        # Caso contrário, identifica as OPs no
-                        # conteúdo para reconhecer anexos diferentes.
+                        # Identifica as OPs no conteúdo para
+                        # reconhecer anexos diferentes.
                         documentos = identificar_documentos(reader)
 
                     if not documentos:
@@ -402,16 +409,20 @@ if df is not None:
                                 ))
                                 continue
 
+                            # ----------------------------------------
+                            # CONTEÚDO DO PDF
+                            # ----------------------------------------
+
                             # Se o documento corresponder ao PDF inteiro,
-                            # mantém os bytes originais, sem reconstruí-lo.
+                            # mantém os bytes originais.
                             if (
                                 len(paginas) == quantidade_paginas
                                 and paginas == list(range(quantidade_paginas))
                             ):
                                 conteudo_documento = conteudo_original
                             else:
-                                # Para PDFs com vários anexos, salva todas
-                                # as páginas identificadas para cada OP.
+                                # Para PDFs com vários anexos, salva
+                                # todas as páginas identificadas para cada OP.
                                 conteudo_documento = gerar_pdf_paginas(
                                     reader,
                                     paginas
@@ -421,9 +432,16 @@ if df is not None:
                                 conteudo_documento
                             )
 
-                            # PDF renomeado sem divisão por tamanho
-                            novo_nome = (
-                                f"Item {item} - OP {numero_op}.pdf"
+                            # ----------------------------------------
+                            # NOME DO ARQUIVO
+                            # ----------------------------------------
+
+                            # Adiciona SOMENTE o Item no início.
+                            # Preserva integralmente o nome original,
+                            # inclusive OP e razão social do fornecedor.
+                            novo_nome = criar_nome_arquivo(
+                                item,
+                                nome_original
                             )
 
                             arquivos_para_zip.append((
