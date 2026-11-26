@@ -1,27 +1,28 @@
 
 import streamlit as st
 import pandas as pd
-import re
 import io
-import zipfile
+import re
 import unicodedata
 
-from pypdf import PdfReader, PdfWriter
+from decimal import Decimal, InvalidOperation
 
 
 # ============================================================
-# CONFIGURAÇÃO
+# CONFIGURAÇÕES
 # ============================================================
 
 st.set_page_config(
-    page_title="Renomeador de PDFs",
-    page_icon="📄",
+    page_title="Cruzamento Extrato x Anexo 4",
+    page_icon="📊",
     layout="wide"
 )
 
+LIMITE_ESTADOS = 200000
+
 
 # ============================================================
-# FUNÇÕES
+# FUNÇÕES DE NORMALIZAÇÃO
 # ============================================================
 
 def normalizar_cabecalho(valor):
@@ -30,861 +31,809 @@ def normalizar_cabecalho(valor):
         c for c in texto
         if not unicodedata.combining(c)
     )
-    return re.sub(r"\s+", " ", texto).strip().lower()
+
+    texto = texto.lower().strip()
+
+    return re.sub(r"[^a-z0-9]", "", texto)
 
 
-def normalizar_valor(valor):
+def localizar_coluna(df, nome):
+    procurado = normalizar_cabecalho(nome)
+
+    for coluna in df.columns:
+        if normalizar_cabecalho(coluna) == procurado:
+            return coluna
+
+    return None
+
+
+def normalizar_op(valor):
     if pd.isna(valor):
         return ""
 
     texto = str(valor).strip()
-    texto = re.sub(r"\.0+$", "", texto)
 
-    return re.sub(r"\D", "", texto)
+    if texto.endswith(".0"):
+        texto = texto[:-2]
 
-
-def extrair_op_do_nome(nome_arquivo):
-    nome_sem_extensao = nome_arquivo.rsplit(".", 1)[0]
-
-    encontrado = re.match(
-        r"^\s*(\d+)",
-        nome_sem_extensao
-    )
-
-    return encontrado.group(1) if encontrado else ""
+    return texto
 
 
-def extrair_op_do_texto(texto):
-    if not texto:
+def formatar_op(valor):
+    if pd.isna(valor):
         return ""
 
-    texto = re.sub(r"\s+", " ", texto)
+    if isinstance(valor, float) and valor.is_integer():
+        return str(int(valor))
 
-    padroes = [
-        r"ordem\s+de\s+pagamento\s*[:\-]?\s*(\d+)",
-        r"\bOP\s*[:\-]?\s*(\d+)",
-        r"\bO\.?\s*P\.?\s*[:\-]?\s*(\d+)",
-    ]
+    return str(valor).strip()
 
-    for padrao in padroes:
-        encontrado = re.search(
-            padrao,
-            texto,
-            flags=re.IGNORECASE
+
+# ============================================================
+# CONVERTER VALORES PARA CENTAVOS
+# ============================================================
+
+def converter_centavos(valor):
+
+    if pd.isna(valor):
+        return None
+
+    if isinstance(valor, (int, float)):
+        try:
+            return int(
+                (Decimal(str(valor)) * 100).quantize(
+                    Decimal("1")
+                )
+            )
+        except Exception:
+            return None
+
+    texto = str(valor).strip()
+
+    texto = texto.replace("R$", "")
+    texto = texto.replace("\xa0", "")
+    texto = texto.replace(" ", "")
+
+    if texto == "":
+        return None
+
+    # Formato brasileiro:
+    # 1.500,00 -> 1500.00
+
+    if "," in texto:
+        texto = texto.replace(".", "")
+        texto = texto.replace(",", ".")
+
+    try:
+        numero = Decimal(texto)
+
+        return int(
+            (numero * 100).quantize(
+                Decimal("1")
+            )
         )
 
-        if encontrado:
-            return normalizar_valor(
-                encontrado.group(1)
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def formatar_moeda(centavos):
+
+    if centavos is None:
+        return ""
+
+    valor = centavos / 100
+
+    return (
+        f"{valor:,.2f}"
+        .replace(",", "X")
+        .replace(".", ",")
+        .replace("X", ".")
+    )
+
+
+# ============================================================
+# PREPARAR COLUNAS M E N DO EXTRATO
+# ============================================================
+
+def preparar_colunas_extrato(df):
+
+    df = df.copy()
+
+    coluna_op = localizar_coluna(
+        df,
+        "Ordem de Pagamento"
+    )
+
+    coluna_item = localizar_coluna(
+        df,
+        "Item"
+    )
+
+    # Se as colunas já existirem, reutiliza.
+    # Caso contrário, insere nas posições M e N.
+
+    if coluna_op is None:
+
+        while len(df.columns) < 12:
+            df[f"Coluna_{len(df.columns) + 1}"] = ""
+
+        df.insert(
+            12,
+            "Ordem de Pagamento",
+            ""
+        )
+
+    else:
+
+        df = df.rename(
+            columns={
+                coluna_op: "Ordem de Pagamento"
+            }
+        )
+
+    if coluna_item is None:
+
+        posicao = list(df.columns).index(
+            "Ordem de Pagamento"
+        ) + 1
+
+        df.insert(
+            posicao,
+            "Item",
+            ""
+        )
+
+    else:
+
+        df = df.rename(
+            columns={
+                coluna_item: "Item"
+            }
+        )
+
+    return df
+
+
+# ============================================================
+# ALGORITMO DE COMBINAÇÃO DE OPs
+# ============================================================
+
+def encontrar_combinacoes(
+    valor_alvo,
+    itens_disponiveis,
+    limite_estados=LIMITE_ESTADOS
+):
+
+    """
+    Procura combinações de valores do Anexo 4
+    cuja soma corresponda exatamente ao valor
+    da saída bancária.
+
+    Retorna no máximo duas combinações:
+    - Uma combinação encontrada: pode ser única.
+    - Duas combinações: existe ambiguidade.
+
+    Se atingir o limite de estados, sinaliza
+    que a busca pode estar incompleta.
+    """
+
+    dp = {
+        0: [()]
+    }
+
+    truncado = False
+
+    for indice, item in enumerate(itens_disponiveis):
+
+        valor = item["valor_centavos"]
+
+        if valor is None or valor <= 0:
+            continue
+
+        if valor > valor_alvo:
+            continue
+
+        novos = {}
+
+        for soma_atual, combinacoes in list(dp.items()):
+
+            nova_soma = soma_atual + valor
+
+            if nova_soma > valor_alvo:
+                continue
+
+            for combinacao in combinacoes:
+
+                nova_combinacao = (
+                    combinacao + (indice,)
+                )
+
+                if nova_soma not in novos:
+                    novos[nova_soma] = []
+
+                if len(novos[nova_soma]) < 2:
+                    novos[nova_soma].append(
+                        nova_combinacao
+                    )
+
+        for soma, combinacoes in novos.items():
+
+            if soma not in dp:
+                dp[soma] = []
+
+            for combinacao in combinacoes:
+
+                if len(dp[soma]) < 2:
+                    dp[soma].append(combinacao)
+
+        if len(dp) >= limite_estados:
+            truncado = True
+            break
+
+    combinacoes = dp.get(
+        valor_alvo,
+        []
+    )
+
+    return combinacoes, truncado
+
+
+# ============================================================
+# CRUZAMENTO DO EXTRATO COM ANEXO 4
+# ============================================================
+
+def cruzar_planilhas(df_extrato, df_anexo):
+
+    df_extrato = preparar_colunas_extrato(
+        df_extrato
+    )
+
+    # Identificar colunas do extrato
+
+    coluna_valor = localizar_coluna(
+        df_extrato,
+        "Valor R$"
+    )
+
+    coluna_inf = localizar_coluna(
+        df_extrato,
+        "Inf."
+    )
+
+    coluna_data = localizar_coluna(
+        df_extrato,
+        "Data balancete"
+    )
+
+    if coluna_valor is None:
+        raise ValueError(
+            "Não encontrei a coluna Valor R$ no extrato."
+        )
+
+    if coluna_inf is None:
+        raise ValueError(
+            "Não encontrei a coluna Inf. no extrato."
+        )
+
+    # Identificar colunas do Anexo 4
+
+    coluna_op = localizar_coluna(
+        df_anexo,
+        "DOCUMENTO-OP"
+    )
+
+    coluna_pagamento = localizar_coluna(
+        df_anexo,
+        "PAGAMENTO-VALOR"
+    )
+
+    if coluna_op is None:
+        raise ValueError(
+            "Não encontrei DOCUMENTO-OP no Anexo 4."
+        )
+
+    if coluna_pagamento is None:
+        raise ValueError(
+            "Não encontrei PAGAMENTO-VALOR no Anexo 4."
+        )
+
+    # --------------------------------------------------------
+    # PREPARAR ITENS DO ANEXO 4
+    # --------------------------------------------------------
+
+    itens_anexo = []
+
+    for indice, linha in df_anexo.iterrows():
+
+        op = formatar_op(
+            linha[coluna_op]
+        )
+
+        valor = converter_centavos(
+            linha[coluna_pagamento]
+        )
+
+        if op == "" or valor is None or valor <= 0:
+            continue
+
+        itens_anexo.append({
+            "indice": indice,
+            "op": op,
+            "valor_centavos": valor,
+            "utilizado": False
+        })
+
+    # --------------------------------------------------------
+    # PROCESSAR EXTRATO
+    # --------------------------------------------------------
+
+    linhas_saida = []
+    relatorio = []
+
+    quantidade_linhas = len(df_extrato)
+
+    for numero_item, (indice, linha) in enumerate(
+        df_extrato.iterrows(),
+        start=1
+    ):
+
+        informacao = str(
+            linha[coluna_inf]
+        ).strip().upper()
+
+        valor_extrato = converter_centavos(
+            linha[coluna_valor]
+        )
+
+        # Cada linha original recebe um Item.
+        # Todas as cópias manterão esse mesmo número.
+
+        item_original = numero_item
+
+        linha_base = linha.copy()
+
+        # ----------------------------------------------------
+        # SOMENTE SAÍDAS "D" SERÃO CRUZADAS
+        # ----------------------------------------------------
+
+        if informacao != "D":
+
+            linha_base["Ordem de Pagamento"] = ""
+            linha_base["Item"] = item_original
+
+            linhas_saida.append(
+                linha_base
             )
 
-    return ""
+            continue
 
+        # ----------------------------------------------------
+        # VALOR INVÁLIDO
+        # ----------------------------------------------------
 
-def criar_nome_arquivo(item, nome_original):
-    item = str(item).strip()
-    item = re.sub(r"\.0+$", "", item)
+        if valor_extrato is None or valor_extrato <= 0:
 
-    return f"Item {item} - {nome_original}"
+            linha_base["Ordem de Pagamento"] = ""
+            linha_base["Item"] = item_original
 
+            linhas_saida.append(
+                linha_base
+            )
 
-def tamanho_mb(conteudo):
-    return len(conteudo) / (1024 * 1024)
+            relatorio.append({
+                "Linha original": numero_item,
+                "Data balancete": (
+                    linha[coluna_data]
+                    if coluna_data else ""
+                ),
+                "Valor do extrato": "",
+                "Item": item_original,
+                "OPs encontradas": "",
+                "Quantidade de OPs": 0,
+                "Status": "Valor inválido"
+            })
 
+            continue
 
-def gerar_pdf_paginas(reader, paginas):
-    writer = PdfWriter()
+        # ----------------------------------------------------
+        # ITENS AINDA NÃO UTILIZADOS
+        # ----------------------------------------------------
 
-    for indice in paginas:
-        writer.add_page(reader.pages[indice])
+        disponiveis = [
+            item
+            for item in itens_anexo
+            if not item["utilizado"]
+        ]
 
-    buffer = io.BytesIO()
-    writer.write(buffer)
+        # ----------------------------------------------------
+        # PRIMEIRO: PROCURAR UMA OP INDIVIDUAL
+        # ----------------------------------------------------
 
-    return buffer.getvalue()
+        correspondencias_diretas = [
+            indice_item
+            for indice_item, item in enumerate(disponiveis)
+            if item["valor_centavos"] == valor_extrato
+        ]
 
+        combinacao_encontrada = None
+        status = ""
 
-def identificar_documentos(reader):
-    """
-    Identifica documentos dentro de um PDF com vários anexos.
+        if len(correspondencias_diretas) == 1:
 
-    Uma nova OP inicia um novo documento.
-    Páginas sem OP são associadas ao documento anterior.
-    """
+            combinacao_encontrada = (
+                correspondencias_diretas[0],
+            )
 
-    documentos = []
-    documento_atual = None
+            status = "Correspondência individual"
 
-    for numero_pagina, pagina in enumerate(reader.pages):
+        elif len(correspondencias_diretas) > 1:
 
-        try:
-            texto = pagina.extract_text() or ""
-        except Exception:
-            texto = ""
-
-        op = extrair_op_do_texto(texto)
-
-        if op:
-
-            if documento_atual is not None:
-                documentos.append(documento_atual)
-
-            documento_atual = {
-                "op": op,
-                "paginas": [numero_pagina]
-            }
-
-        elif documento_atual is not None:
-
-            documento_atual["paginas"].append(
-                numero_pagina
+            status = (
+                "Ambíguo: mais de uma OP com o mesmo valor"
             )
 
         else:
 
-            documento_atual = {
-                "op": "",
-                "paginas": [numero_pagina]
-            }
+            # ------------------------------------------------
+            # SEGUNDO: PROCURAR SOMA DE VÁRIAS OPs
+            # ------------------------------------------------
 
-    if documento_atual is not None:
-        documentos.append(documento_atual)
+            combinacoes, truncado = encontrar_combinacoes(
+                valor_extrato,
+                disponiveis
+            )
 
-    return documentos
+            if len(combinacoes) == 1 and not truncado:
 
+                combinacao_encontrada = combinacoes[0]
 
-def buscar_item(df, numero_op):
+                status = (
+                    "Correspondência por aglutinação"
+                )
 
-    if not numero_op:
-        return None
+            elif len(combinacoes) > 1:
 
-    correspondencia = df[
-        df["OP_NORMALIZADA"] == numero_op
-    ]
+                status = (
+                    "Ambíguo: mais de uma combinação possível"
+                )
 
-    if correspondencia.empty:
-        return None
+            elif truncado:
 
-    return correspondencia.iloc[0]
+                status = (
+                    "Busca incompleta: limite de processamento atingido"
+                )
 
+            else:
 
-def resultado_linha(
-    arquivo,
-    pagina_inicial="",
-    pagina_final="",
-    op="",
-    item="",
-    tamanho="",
-    novo_nome="",
-    status="",
-    data_extrato="",
-    pasta=""
-):
+                status = "Não encontrada"
 
-    return {
-        "Arquivo original": arquivo,
-        "Página inicial": pagina_inicial,
-        "Página final": pagina_final,
-        "OP identificada": op,
-        "Item": item,
-        "Data do extrato": data_extrato,
-        "Pasta de destino": pasta,
-        "Tamanho MB": tamanho,
-        "Novo nome": novo_nome,
-        "Status": status
-    }
+        # ----------------------------------------------------
+        # GERAR LINHAS DO EXTRATO
+        # ----------------------------------------------------
+
+        ops_encontradas = []
+
+        if combinacao_encontrada is not None:
+
+            for indice_item in combinacao_encontrada:
+
+                item_anexo = disponiveis[
+                    indice_item
+                ]
+
+                op_encontrada = item_anexo["op"]
+
+                ops_encontradas.append(
+                    op_encontrada
+                )
+
+                # Marcar OP como utilizada.
+                # Ela não poderá ser usada novamente.
+
+                item_anexo["utilizado"] = True
+
+                # Criar uma cópia da linha original
+
+                nova_linha = linha.copy()
+
+                nova_linha["Ordem de Pagamento"] = (
+                    op_encontrada
+                )
+
+                # Todas as OPs da mesma saída
+                # recebem o mesmo Item.
+
+                nova_linha["Item"] = item_original
+
+                linhas_saida.append(
+                    nova_linha
+                )
+
+        else:
+
+            # Quando não encontrar correspondência,
+            # manter a linha original sem OP.
+
+            linha_base["Ordem de Pagamento"] = ""
+            linha_base["Item"] = item_original
+
+            linhas_saida.append(
+                linha_base
+            )
+
+        # ----------------------------------------------------
+        # RELATÓRIO DE CONCILIAÇÃO
+        # ----------------------------------------------------
+
+        relatorio.append({
+
+            "Linha original": numero_item,
+
+            "Data balancete": (
+                linha[coluna_data]
+                if coluna_data else ""
+            ),
+
+            "Valor do extrato": formatar_moeda(
+                valor_extrato
+            ),
+
+            "Item": item_original,
+
+            "OPs encontradas": ", ".join(
+                ops_encontradas
+            ),
+
+            "Quantidade de OPs": len(
+                ops_encontradas
+            ),
+
+            "Status": status
+
+        })
+
+    # --------------------------------------------------------
+    # GERAR DATAFRAME FINAL
+    # --------------------------------------------------------
+
+    df_final = pd.DataFrame(
+        linhas_saida
+    )
+
+    df_final.reset_index(
+        drop=True,
+        inplace=True
+    )
+
+    # Garantir posição das colunas M e N
+
+    colunas = list(df_final.columns)
+
+    colunas.remove("Ordem de Pagamento")
+    colunas.remove("Item")
+
+    colunas.insert(
+        12,
+        "Ordem de Pagamento"
+    )
+
+    colunas.insert(
+        13,
+        "Item"
+    )
+
+    df_final = df_final[colunas]
+
+    df_relatorio = pd.DataFrame(
+        relatorio
+    )
+
+    return (
+        df_final,
+        df_relatorio
+    )
 
 
 # ============================================================
-# TÍTULO
+# INTERFACE STREAMLIT
 # ============================================================
 
-st.title("📄 Renomeador de PDFs")
+st.title(
+    "📊 Cruzamento Extrato Bancário x Anexo 4"
+)
 
 st.write(
     """
-    O sistema identifica a Ordem de Pagamento no PDF,
-    localiza o Item e a data correspondente no Excel
-    e organiza os documentos automaticamente em pastas
-    de acordo com a data do extrato.
+    O sistema compara as saídas do extrato bancário
+    com os pagamentos do Anexo 4, identifica as
+    Ordens de Pagamento e desmembra as linhas
+    quando uma saída corresponde à soma de vários títulos.
+    """
+)
 
-    Os arquivos PDF ficam diretamente dentro de cada
-    pasta de data, sem subpastas de Item.
-
-    O Item é acrescentado ao início do nome original,
-    preservando a razão social e as demais informações.
-
-    PDFs com vários anexos também são analisados
-    para identificar e separar cada documento completo.
+st.info(
+    """
+    **Regra do Item:** a numeração começa em 1 e segue
+    a ordem original do extrato. Quando uma saída gera
+    várias linhas, todas recebem o mesmo Item.
     """
 )
 
 st.divider()
 
+# ------------------------------------------------------------
+# UPLOAD EXTRATO
+# ------------------------------------------------------------
 
-# ============================================================
-# 1 - ENVIAR EXTRATO EXCEL
-# ============================================================
+st.header("1. Extrato bancário")
 
-st.header("1️⃣ Enviar extrato bancário")
-
-arquivo_excel = st.file_uploader(
-    "Selecione o arquivo Excel",
+arquivo_extrato = st.file_uploader(
+    "Selecione o extrato em Excel",
     type=["xlsx", "xls"],
-    key="arquivo_excel"
+    key="extrato"
 )
 
-df = None
+# ------------------------------------------------------------
+# UPLOAD ANEXO 4
+# ------------------------------------------------------------
 
-if arquivo_excel is not None:
+st.header("2. Anexo 4")
 
-    try:
+arquivo_anexo = st.file_uploader(
+    "Selecione o Anexo 4 em Excel",
+    type=["xlsx", "xls"],
+    key="anexo"
+)
 
-        df_lido = pd.read_excel(
-            arquivo_excel,
-            dtype=str
-        )
+# ------------------------------------------------------------
+# PROCESSAMENTO
+# ------------------------------------------------------------
 
-        df_lido.columns = [
-            str(coluna).strip()
-            for coluna in df_lido.columns
-        ]
+if arquivo_extrato and arquivo_anexo:
 
-        coluna_op = "Ordem de Pagamento"
-        coluna_item = "Item"
-
-        # Identificar coluna Data balancete ou Data
-
-        mapa_cabecalhos = {
-            normalizar_cabecalho(coluna): coluna
-            for coluna in df_lido.columns
-        }
-
-        coluna_data = (
-            mapa_cabecalhos.get("data balancete")
-            or mapa_cabecalhos.get("data")
-        )
-
-        if coluna_op not in df_lido.columns:
-
-            st.error(
-                "❌ A coluna 'Ordem de Pagamento' não foi encontrada."
-            )
-
-            st.write(
-                "Colunas encontradas:",
-                list(df_lido.columns)
-            )
-
-        elif coluna_item not in df_lido.columns:
-
-            st.error(
-                "❌ A coluna 'Item' não foi encontrada."
-            )
-
-            st.write(
-                "Colunas encontradas:",
-                list(df_lido.columns)
-            )
-
-        elif coluna_data is None:
-
-            st.error(
-                "❌ Não foi encontrada a coluna "
-                "'Data balancete' ou 'Data'."
-            )
-
-            st.write(
-                "Colunas encontradas:",
-                list(df_lido.columns)
-            )
-
-        else:
-
-            df = df_lido.copy()
-
-            # Normalizar OP
-
-            df["OP_NORMALIZADA"] = (
-                df[coluna_op].apply(normalizar_valor)
-            )
-
-            # Converter datas
-
-            datas_convertidas = pd.to_datetime(
-                df[coluna_data],
-                dayfirst=True,
-                errors="coerce"
-            )
-
-            df["DATA_FORMATADA"] = (
-                datas_convertidas.dt.strftime("%d-%m-%Y")
-            )
-
-            st.success(
-                f"✅ Excel carregado: {arquivo_excel.name}"
-            )
-
-            st.write(
-                f"**{len(df)} registros encontrados.**"
-            )
-
-            st.success(
-                f"📅 Coluna de data identificada: {coluna_data}"
-            )
-
-            st.subheader("📊 Informações utilizadas")
-
-            st.dataframe(
-                df[
-                    [
-                        coluna_data,
-                        coluna_op,
-                        coluna_item
-                    ]
-                ].copy(),
-                use_container_width=True,
-                hide_index=True
-            )
-
-    except Exception as erro:
-
-        st.error(
-            f"❌ Erro ao ler o Excel: {erro}"
-        )
-
-
-# ============================================================
-# 2 - SELEÇÃO DOS PDFs
-# ============================================================
-
-if df is not None:
-
-    st.divider()
-
-    st.header("2️⃣ Selecionar PDFs")
-
-    arquivos_pdf = st.file_uploader(
-        """
-        Selecione os PDFs que deseja organizar.
-        Você pode selecionar vários arquivos de uma só vez.
-        """,
-        type=["pdf"],
-        accept_multiple_files=True,
-        key="arquivos_pdf"
+    st.success(
+        "Os dois arquivos foram selecionados."
     )
 
-    if arquivos_pdf:
+    if st.button(
+        "🚀 Realizar cruzamento",
+        type="primary",
+        use_container_width=True
+    ):
 
-        st.success(
-            f"✅ {len(arquivos_pdf)} PDF(s) selecionado(s)"
-        )
+        try:
 
-        st.divider()
+            # Ler primeira aba de cada arquivo
 
-        st.header("3️⃣ Processar documentos")
+            df_extrato = pd.read_excel(
+                arquivo_extrato,
+                dtype=object
+            )
 
-        if st.button(
-            "🚀 Organizar PDFs por Data e Item",
-            type="primary",
-            use_container_width=True
-        ):
+            df_anexo = pd.read_excel(
+                arquivo_anexo,
+                dtype=object
+            )
 
-            resultados = []
-
-            arquivos_para_zip = []
-
-            progresso = st.progress(0)
-
-            total_arquivos = len(arquivos_pdf)
-
-            # ====================================================
-            # PROCESSAR CADA PDF
-            # ====================================================
-
-            for indice_arquivo, arquivo_pdf in enumerate(
-                arquivos_pdf
+            with st.spinner(
+                "Realizando cruzamento dos valores..."
             ):
 
-                nome_original = arquivo_pdf.name
-
-                tamanho_original = 0
-
-                try:
-
-                    conteudo_original = (
-                        arquivo_pdf.getvalue()
-                    )
-
-                    tamanho_original = tamanho_mb(
-                        conteudo_original
-                    )
-
-                    reader = PdfReader(
-                        io.BytesIO(conteudo_original)
-                    )
-
-                    quantidade_paginas = len(
-                        reader.pages
-                    )
-
-                    # --------------------------------------------
-                    # IDENTIFICAR DOCUMENTOS
-                    # --------------------------------------------
-
-                    numero_op_nome = extrair_op_do_nome(
-                        nome_original
-                    )
-
-                    # Se a OP estiver no início do nome,
-                    # considera o PDF inteiro como um documento.
-
-                    if numero_op_nome:
-
-                        documentos = [{
-                            "op": numero_op_nome,
-                            "paginas": list(
-                                range(quantidade_paginas)
-                            )
-                        }]
-
-                    else:
-
-                        documentos = identificar_documentos(
-                            reader
-                        )
-
-                    if not documentos:
-
-                        resultados.append(
-                            resultado_linha(
-                                nome_original,
-                                tamanho=round(
-                                    tamanho_original, 2
-                                ),
-                                status="❌ Nenhuma OP identificada"
-                            )
-                        )
-
-                    else:
-
-                        for documento in documentos:
-
-                            numero_op = documento["op"]
-
-                            paginas = documento["paginas"]
-
-                            if not paginas:
-                                continue
-
-                            pagina_inicial = paginas[0] + 1
-
-                            pagina_final = paginas[-1] + 1
-
-                            if not numero_op:
-
-                                resultados.append(
-                                    resultado_linha(
-                                        nome_original,
-                                        pagina_inicial,
-                                        pagina_final,
-                                        tamanho=round(
-                                            tamanho_original, 2
-                                        ),
-                                        status="⚠️ Páginas sem OP identificada"
-                                    )
-                                )
-
-                                continue
-
-                            # ------------------------------------
-                            # LOCALIZAR ITEM NO EXCEL
-                            # ------------------------------------
-
-                            linha = buscar_item(
-                                df,
-                                numero_op
-                            )
-
-                            if linha is None:
-
-                                resultados.append(
-                                    resultado_linha(
-                                        nome_original,
-                                        pagina_inicial,
-                                        pagina_final,
-                                        op=numero_op,
-                                        tamanho=round(
-                                            tamanho_original, 2
-                                        ),
-                                        status="⚠️ OP não encontrada no Excel"
-                                    )
-                                )
-
-                                continue
-
-                            item = str(
-                                linha["Item"]
-                            ).strip()
-
-                            data_extrato = linha.get(
-                                "DATA_FORMATADA", ""
-                            )
-
-                            # ------------------------------------
-                            # IDENTIFICAR DATA DA PASTA
-                            # ------------------------------------
-
-                            if (
-                                pd.isna(data_extrato)
-                                or str(data_extrato).strip()
-                                in ("", "nan", "NaT")
-                            ):
-
-                                pasta_data = (
-                                    "Data nao identificada"
-                                )
-
-                                data_extrato = (
-                                    "Não identificada"
-                                )
-
-                            else:
-
-                                # Somente a data.
-                                # Exemplo: 01-10-2026
-
-                                pasta_data = str(
-                                    data_extrato
-                                )
-
-                            if (
-                                item == ""
-                                or item.lower() == "nan"
-                            ):
-
-                                resultados.append(
-                                    resultado_linha(
-                                        nome_original,
-                                        pagina_inicial,
-                                        pagina_final,
-                                        op=numero_op,
-                                        tamanho=round(
-                                            tamanho_original, 2
-                                        ),
-                                        status="⚠️ Item vazio"
-                                    )
-                                )
-
-                                continue
-
-                            # ------------------------------------
-                            # CONTEÚDO DO PDF
-                            # ------------------------------------
-
-                            if (
-                                len(paginas) == quantidade_paginas
-                                and paginas == list(
-                                    range(quantidade_paginas)
-                                )
-                            ):
-
-                                conteudo_documento = (
-                                    conteudo_original
-                                )
-
-                            else:
-
-                                conteudo_documento = (
-                                    gerar_pdf_paginas(
-                                        reader,
-                                        paginas
-                                    )
-                                )
-
-                            tamanho_documento = tamanho_mb(
-                                conteudo_documento
-                            )
-
-                            # ------------------------------------
-                            # NOME DO ARQUIVO
-                            # ------------------------------------
-
-                            novo_nome = criar_nome_arquivo(
-                                item,
-                                nome_original
-                            )
-
-                            # ------------------------------------
-                            # ORGANIZAÇÃO DAS PASTAS
-                            # ------------------------------------
-
-                            # IMPORTANTE:
-                            # O PDF ficará diretamente dentro
-                            # da pasta da data.
-                            #
-                            # Não haverá subpasta de Item.
-
-                            pasta_destino = pasta_data
-
-                            caminho_no_zip = (
-                                f"{pasta_destino}/{novo_nome}"
-                            )
-
-                            arquivos_para_zip.append(
-                                (
-                                    caminho_no_zip,
-                                    conteudo_documento
-                                )
-                            )
-
-                            # ------------------------------------
-                            # RESULTADO
-                            # ------------------------------------
-
-                            status_documento = (
-                                "✅ Encontrado"
-                                if data_extrato != "Não identificada"
-                                else "⚠️ Encontrado, mas sem data válida"
-                            )
-
-                            resultados.append(
-                                resultado_linha(
-                                    nome_original,
-                                    pagina_inicial,
-                                    pagina_final,
-                                    op=numero_op,
-                                    item=item,
-                                    tamanho=round(
-                                        tamanho_documento, 2
-                                    ),
-                                    novo_nome=novo_nome,
-                                    status=status_documento,
-                                    data_extrato=data_extrato,
-                                    pasta=pasta_destino
-                                )
-                            )
-
-                except Exception as erro:
-
-                    resultados.append(
-                        resultado_linha(
-                            nome_original,
-                            tamanho=round(
-                                tamanho_original, 2
-                            ),
-                            status=f"❌ Erro: {erro}"
-                        )
-                    )
-
-                progresso.progress(
-                    (indice_arquivo + 1) / total_arquivos
+                df_final, df_relatorio = cruzar_planilhas(
+                    df_extrato,
+                    df_anexo
                 )
 
-            # ====================================================
-            # 4 - RESULTADOS
-            # ====================================================
-
-            st.divider()
-
-            st.header("4️⃣ Resultado do processamento")
-
-            df_resultados = pd.DataFrame(
-                resultados
+            st.success(
+                "Cruzamento concluído!"
             )
 
-            st.dataframe(
-                df_resultados,
-                use_container_width=True,
-                hide_index=True
+            # ------------------------------------------------
+            # INDICADORES
+            # ------------------------------------------------
+
+            total_linhas = len(df_final)
+
+            total_com_op = (
+                df_final["Ordem de Pagamento"]
+                .astype(str)
+                .str.strip()
+                .ne("")
+                .sum()
             )
 
-            total = len(resultados)
-
-            encontrados = sum(
-                resultado["Status"].startswith("✅ Encontrado")
-                for resultado in resultados
-            )
-
-            problemas = total - encontrados
+            total_sem_op = total_linhas - total_com_op
 
             col1, col2, col3 = st.columns(3)
 
-            with col1:
+            col1.metric(
+                "Linhas no extrato final",
+                total_linhas
+            )
 
-                st.metric(
-                    "Documentos processados",
-                    total
+            col2.metric(
+                "Linhas com OP",
+                int(total_com_op)
+            )
+
+            col3.metric(
+                "Linhas sem OP",
+                int(total_sem_op)
+            )
+
+            # ------------------------------------------------
+            # VISUALIZAR EXTRATO
+            # ------------------------------------------------
+
+            st.subheader(
+                "3. Extrato preenchido"
+            )
+
+            st.dataframe(
+                df_final,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            # ------------------------------------------------
+            # VISUALIZAR RELATÓRIO
+            # ------------------------------------------------
+
+            st.subheader(
+                "4. Relatório de conciliação"
+            )
+
+            st.dataframe(
+                df_relatorio,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            # ------------------------------------------------
+            # GERAR ARQUIVO EXCEL
+            # ------------------------------------------------
+
+            excel_buffer = io.BytesIO()
+
+            with pd.ExcelWriter(
+                excel_buffer,
+                engine="openpyxl"
+            ) as writer:
+
+                df_final.to_excel(
+                    writer,
+                    sheet_name="Extrato preenchido",
+                    index=False
                 )
 
-            with col2:
-
-                st.metric(
-                    "Encontrados",
-                    encontrados
+                df_relatorio.to_excel(
+                    writer,
+                    sheet_name="Relatorio conciliacao",
+                    index=False
                 )
 
-            with col3:
+            excel_buffer.seek(0)
 
-                st.metric(
-                    "Com problema",
-                    problemas
-                )
+            st.download_button(
+                label="📥 Baixar extrato preenchido e relatório",
+                data=excel_buffer.getvalue(),
+                file_name="Extrato_Cruzado_Anexo4.xlsx",
+                mime=(
+                    "application/vnd.openxmlformats-officedocument."
+                    "spreadsheetml.sheet"
+                ),
+                use_container_width=True
+            )
 
-            # ====================================================
-            # 5 - GERAR ZIP COM PASTAS POR DATA
-            # ====================================================
+        except Exception as erro:
 
-            if arquivos_para_zip:
+            st.error(
+                f"Erro durante o processamento: {erro}"
+            )
 
-                st.divider()
+else:
 
-                st.header(
-                    "5️⃣ Baixar PDFs organizados por data"
-                )
-
-                zip_buffer = io.BytesIO()
-
-                with zipfile.ZipFile(
-                    zip_buffer,
-                    "w",
-                    zipfile.ZIP_DEFLATED
-                ) as zip_file:
-
-                    nomes_utilizados = set()
-
-                    for caminho_no_zip, conteudo in (
-                        arquivos_para_zip
-                    ):
-
-                        caminho_final = caminho_no_zip
-
-                        contador = 1
-
-                        while caminho_final in nomes_utilizados:
-
-                            pasta_e_nome = (
-                                caminho_no_zip.rsplit("/", 1)
-                            )
-
-                            nome_original_zip = (
-                                pasta_e_nome[-1]
-                            )
-
-                            nome_sem_extensao = (
-                                nome_original_zip.rsplit(".", 1)[0]
-                            )
-
-                            extensao = (
-                                "."
-                                + nome_original_zip.rsplit(".", 1)[1]
-                                if "." in nome_original_zip
-                                else ""
-                            )
-
-                            caminho_final = (
-                                f"{pasta_e_nome[0]}/"
-                                f"{nome_sem_extensao} "
-                                f"({contador}){extensao}"
-                            )
-
-                            contador += 1
-
-                        nomes_utilizados.add(
-                            caminho_final
-                        )
-
-                        zip_file.writestr(
-                            caminho_final,
-                            conteudo
-                        )
-
-                zip_buffer.seek(0)
-
-                st.download_button(
-                    label="📦 Baixar PDFs organizados por data",
-                    data=zip_buffer.getvalue(),
-                    file_name="Arquivos_Organizados_por_Data.zip",
-                    mime="application/zip",
-                    use_container_width=True
-                )
-
-            # ====================================================
-            # 6 - RELATÓRIO EXCEL
-            # ====================================================
-
-            if resultados:
-
-                st.divider()
-
-                st.header("6️⃣ Baixar relatório")
-
-                excel_resultado = io.BytesIO()
-
-                with pd.ExcelWriter(
-                    excel_resultado,
-                    engine="openpyxl"
-                ) as writer:
-
-                    df_resultados.to_excel(
-                        writer,
-                        index=False,
-                        sheet_name="Resultado"
-                    )
-
-                excel_resultado.seek(0)
-
-                st.download_button(
-                    label="📊 Baixar relatório Excel",
-                    data=excel_resultado.getvalue(),
-                    file_name="Resultado_processamento.xlsx",
-                    mime=(
-                        "application/vnd.openxmlformats-officedocument."
-                        "spreadsheetml.sheet"
-                    ),
-                    use_container_width=True
-                )
-
-            # ====================================================
-            # 7 - MENSAGEM FINAL
-            # ====================================================
-
-            if encontrados == total and total > 0:
-
-                st.success(
-                    "🎉 Todos os documentos foram processados com sucesso!"
-                )
-
-            elif encontrados > 0:
-
-                st.warning(
-                    f"⚠️ {encontrados} documento(s) foram processados e "
-                    f"{problemas} precisam de verificação."
-                )
-
-            else:
-
-                st.error(
-                    "❌ Nenhum documento foi relacionado ao Excel."
-                )
-
-
-# ============================================================
-# RODAPÉ
-# ============================================================
-
-st.markdown(
-    """
-    <div style="
-        text-align: center;
-        color: #808080;
-        font-size: 14px;
-        padding: 20px 0;
-        border-top: 1px solid #e0e0e0;
-        margin-top: 30px;
-    ">
-        Desenvolvido por <strong>Leto Milton</strong> © 2026
-    </div>
-    """,
-    unsafe_allow_html=True
-)
+    st.warning(
+        "Selecione o extrato e o Anexo 4 para iniciar."
+    )
