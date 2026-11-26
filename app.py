@@ -5,6 +5,7 @@ import re
 import io
 import zipfile
 import unicodedata
+
 from pypdf import PdfReader, PdfWriter
 
 
@@ -13,7 +14,7 @@ from pypdf import PdfReader, PdfWriter
 # ============================================================
 
 st.set_page_config(
-    page_title="Organizador de PDFs",
+    page_title="Renomeador de PDFs",
     page_icon="📄",
     layout="wide"
 )
@@ -43,8 +44,12 @@ def normalizar_valor(valor):
 
 
 def extrair_op_do_nome(nome_arquivo):
-    nome = nome_arquivo.rsplit(".", 1)[0]
-    encontrado = re.match(r"^\s*(\d+)", nome)
+    nome_sem_extensao = nome_arquivo.rsplit(".", 1)[0]
+
+    encontrado = re.match(
+        r"^\s*(\d+)",
+        nome_sem_extensao
+    )
 
     return encontrado.group(1) if encontrado else ""
 
@@ -100,6 +105,13 @@ def gerar_pdf_paginas(reader, paginas):
 
 
 def identificar_documentos(reader):
+    """
+    Identifica documentos dentro de um PDF com vários anexos.
+
+    Uma nova OP inicia um novo documento.
+    Páginas sem OP são associadas ao documento anterior.
+    """
+
     documentos = []
     documento_atual = None
 
@@ -187,16 +199,20 @@ def resultado_linha(
 # TÍTULO
 # ============================================================
 
-st.title("📄 Organizador de PDFs por Dia e Item")
+st.title("📄 Renomeador de PDFs")
 
 st.write(
     """
     O sistema identifica a Ordem de Pagamento no PDF,
     localiza o Item e a data correspondente no Excel
-    e organiza os documentos automaticamente em pastas.
+    e organiza os documentos automaticamente em pastas
+    de acordo com a data do extrato.
 
-    A estrutura será organizada por dia do extrato
-    e por Item, preservando o nome original dos PDFs.
+    Os arquivos PDF ficam diretamente dentro de cada
+    pasta de data, sem subpastas de Item.
+
+    O Item é acrescentado ao início do nome original,
+    preservando a razão social e as demais informações.
 
     PDFs com vários anexos também são analisados
     para identificar e separar cada documento completo.
@@ -207,7 +223,7 @@ st.divider()
 
 
 # ============================================================
-# 1 - EXTRATO EXCEL
+# 1 - ENVIAR EXTRATO EXCEL
 # ============================================================
 
 st.header("1️⃣ Enviar extrato bancário")
@@ -237,6 +253,8 @@ if arquivo_excel is not None:
         coluna_op = "Ordem de Pagamento"
         coluna_item = "Item"
 
+        # Identificar coluna Data balancete ou Data
+
         mapa_cabecalhos = {
             normalizar_cabecalho(coluna): coluna
             for coluna in df_lido.columns
@@ -250,28 +268,48 @@ if arquivo_excel is not None:
         if coluna_op not in df_lido.columns:
 
             st.error(
-                "A coluna Ordem de Pagamento não foi encontrada."
+                "❌ A coluna 'Ordem de Pagamento' não foi encontrada."
+            )
+
+            st.write(
+                "Colunas encontradas:",
+                list(df_lido.columns)
             )
 
         elif coluna_item not in df_lido.columns:
 
             st.error(
-                "A coluna Item não foi encontrada."
+                "❌ A coluna 'Item' não foi encontrada."
+            )
+
+            st.write(
+                "Colunas encontradas:",
+                list(df_lido.columns)
             )
 
         elif coluna_data is None:
 
             st.error(
-                "Não foi encontrada a coluna Data balancete ou Data."
+                "❌ Não foi encontrada a coluna "
+                "'Data balancete' ou 'Data'."
+            )
+
+            st.write(
+                "Colunas encontradas:",
+                list(df_lido.columns)
             )
 
         else:
 
             df = df_lido.copy()
 
+            # Normalizar OP
+
             df["OP_NORMALIZADA"] = (
                 df[coluna_op].apply(normalizar_valor)
             )
+
+            # Converter datas
 
             datas_convertidas = pd.to_datetime(
                 df[coluna_data],
@@ -284,7 +322,7 @@ if arquivo_excel is not None:
             )
 
             st.success(
-                f"Excel carregado: {arquivo_excel.name}"
+                f"✅ Excel carregado: {arquivo_excel.name}"
             )
 
             st.write(
@@ -292,10 +330,10 @@ if arquivo_excel is not None:
             )
 
             st.success(
-                f"Coluna de data identificada: {coluna_data}"
+                f"📅 Coluna de data identificada: {coluna_data}"
             )
 
-            st.subheader("Informações utilizadas")
+            st.subheader("📊 Informações utilizadas")
 
             st.dataframe(
                 df[
@@ -304,7 +342,7 @@ if arquivo_excel is not None:
                         coluna_op,
                         coluna_item
                     ]
-                ],
+                ].copy(),
                 use_container_width=True,
                 hide_index=True
             )
@@ -312,7 +350,7 @@ if arquivo_excel is not None:
     except Exception as erro:
 
         st.error(
-            f"Erro ao ler o Excel: {erro}"
+            f"❌ Erro ao ler o Excel: {erro}"
         )
 
 
@@ -327,7 +365,10 @@ if df is not None:
     st.header("2️⃣ Selecionar PDFs")
 
     arquivos_pdf = st.file_uploader(
-        "Selecione os PDFs que deseja organizar",
+        """
+        Selecione os PDFs que deseja organizar.
+        Você pode selecionar vários arquivos de uma só vez.
+        """,
         type=["pdf"],
         accept_multiple_files=True,
         key="arquivos_pdf"
@@ -336,7 +377,7 @@ if df is not None:
     if arquivos_pdf:
 
         st.success(
-            f"{len(arquivos_pdf)} PDF(s) selecionado(s)"
+            f"✅ {len(arquivos_pdf)} PDF(s) selecionado(s)"
         )
 
         st.divider()
@@ -344,12 +385,13 @@ if df is not None:
         st.header("3️⃣ Processar documentos")
 
         if st.button(
-            "🚀 Organizar PDFs por Dia e Item",
+            "🚀 Organizar PDFs por Data e Item",
             type="primary",
             use_container_width=True
         ):
 
             resultados = []
+
             arquivos_para_zip = []
 
             progresso = st.progress(0)
@@ -357,7 +399,7 @@ if df is not None:
             total_arquivos = len(arquivos_pdf)
 
             # ====================================================
-            # PROCESSAMENTO
+            # PROCESSAR CADA PDF
             # ====================================================
 
             for indice_arquivo, arquivo_pdf in enumerate(
@@ -365,6 +407,7 @@ if df is not None:
             ):
 
                 nome_original = arquivo_pdf.name
+
                 tamanho_original = 0
 
                 try:
@@ -386,12 +429,15 @@ if df is not None:
                     )
 
                     # --------------------------------------------
-                    # IDENTIFICAR OP
+                    # IDENTIFICAR DOCUMENTOS
                     # --------------------------------------------
 
                     numero_op_nome = extrair_op_do_nome(
                         nome_original
                     )
+
+                    # Se a OP estiver no início do nome,
+                    # considera o PDF inteiro como um documento.
 
                     if numero_op_nome:
 
@@ -416,7 +462,7 @@ if df is not None:
                                 tamanho=round(
                                     tamanho_original, 2
                                 ),
-                                status="Nenhuma OP identificada"
+                                status="❌ Nenhuma OP identificada"
                             )
                         )
 
@@ -425,12 +471,14 @@ if df is not None:
                         for documento in documentos:
 
                             numero_op = documento["op"]
+
                             paginas = documento["paginas"]
 
                             if not paginas:
                                 continue
 
                             pagina_inicial = paginas[0] + 1
+
                             pagina_final = paginas[-1] + 1
 
                             if not numero_op:
@@ -443,7 +491,7 @@ if df is not None:
                                         tamanho=round(
                                             tamanho_original, 2
                                         ),
-                                        status="Páginas sem OP identificada"
+                                        status="⚠️ Páginas sem OP identificada"
                                     )
                                 )
 
@@ -469,7 +517,7 @@ if df is not None:
                                         tamanho=round(
                                             tamanho_original, 2
                                         ),
-                                        status="OP não encontrada no Excel"
+                                        status="⚠️ OP não encontrada no Excel"
                                     )
                                 )
 
@@ -484,7 +532,7 @@ if df is not None:
                             )
 
                             # ------------------------------------
-                            # IDENTIFICAR DATA
+                            # IDENTIFICAR DATA DA PASTA
                             # ------------------------------------
 
                             if (
@@ -503,11 +551,17 @@ if df is not None:
 
                             else:
 
-                                pasta_data = (
-                                    f"Dia {data_extrato}"
+                                # Somente a data.
+                                # Exemplo: 01-10-2026
+
+                                pasta_data = str(
+                                    data_extrato
                                 )
 
-                            if item == "" or item.lower() == "nan":
+                            if (
+                                item == ""
+                                or item.lower() == "nan"
+                            ):
 
                                 resultados.append(
                                     resultado_linha(
@@ -518,14 +572,14 @@ if df is not None:
                                         tamanho=round(
                                             tamanho_original, 2
                                         ),
-                                        status="Item vazio"
+                                        status="⚠️ Item vazio"
                                     )
                                 )
 
                                 continue
 
                             # ------------------------------------
-                            # GERAR PDF
+                            # CONTEÚDO DO PDF
                             # ------------------------------------
 
                             if (
@@ -562,12 +616,16 @@ if df is not None:
                             )
 
                             # ------------------------------------
-                            # CRIAR ESTRUTURA DE PASTAS
+                            # ORGANIZAÇÃO DAS PASTAS
                             # ------------------------------------
 
-                            pasta_destino = (
-                                f"{pasta_data}/Item {item}"
-                            )
+                            # IMPORTANTE:
+                            # O PDF ficará diretamente dentro
+                            # da pasta da data.
+                            #
+                            # Não haverá subpasta de Item.
+
+                            pasta_destino = pasta_data
 
                             caminho_no_zip = (
                                 f"{pasta_destino}/{novo_nome}"
@@ -580,10 +638,14 @@ if df is not None:
                                 )
                             )
 
+                            # ------------------------------------
+                            # RESULTADO
+                            # ------------------------------------
+
                             status_documento = (
-                                "Encontrado"
+                                "✅ Encontrado"
                                 if data_extrato != "Não identificada"
-                                else "Encontrado, mas sem data válida"
+                                else "⚠️ Encontrado, mas sem data válida"
                             )
 
                             resultados.append(
@@ -611,7 +673,7 @@ if df is not None:
                             tamanho=round(
                                 tamanho_original, 2
                             ),
-                            status=f"Erro: {erro}"
+                            status=f"❌ Erro: {erro}"
                         )
                     )
 
@@ -640,7 +702,7 @@ if df is not None:
             total = len(resultados)
 
             encontrados = sum(
-                resultado["Status"].startswith("Encontrado")
+                resultado["Status"].startswith("✅ Encontrado")
                 for resultado in resultados
             )
 
@@ -670,7 +732,7 @@ if df is not None:
                 )
 
             # ====================================================
-            # 5 - GERAR ZIP COM PASTAS
+            # 5 - GERAR ZIP COM PASTAS POR DATA
             # ====================================================
 
             if arquivos_para_zip:
@@ -678,7 +740,7 @@ if df is not None:
                 st.divider()
 
                 st.header(
-                    "5️⃣ Baixar PDFs organizados em pastas"
+                    "5️⃣ Baixar PDFs organizados por data"
                 )
 
                 zip_buffer = io.BytesIO()
@@ -696,6 +758,7 @@ if df is not None:
                     ):
 
                         caminho_final = caminho_no_zip
+
                         contador = 1
 
                         while caminho_final in nomes_utilizados:
@@ -739,11 +802,9 @@ if df is not None:
                 zip_buffer.seek(0)
 
                 st.download_button(
-                    label="📦 Baixar PDFs organizados por dia e item",
+                    label="📦 Baixar PDFs organizados por data",
                     data=zip_buffer.getvalue(),
-                    file_name=(
-                        "Arquivos_Organizados_por_Dia_e_Item.zip"
-                    ),
+                    file_name="Arquivos_Organizados_por_Data.zip",
                     mime="application/zip",
                     use_container_width=True
                 )
@@ -791,20 +852,20 @@ if df is not None:
             if encontrados == total and total > 0:
 
                 st.success(
-                    "Todos os documentos foram processados com sucesso!"
+                    "🎉 Todos os documentos foram processados com sucesso!"
                 )
 
             elif encontrados > 0:
 
                 st.warning(
-                    f"{encontrados} documento(s) processados e "
+                    f"⚠️ {encontrados} documento(s) foram processados e "
                     f"{problemas} precisam de verificação."
                 )
 
             else:
 
                 st.error(
-                    "Nenhum documento foi relacionado ao Excel."
+                    "❌ Nenhum documento foi relacionado ao Excel."
                 )
 
 
